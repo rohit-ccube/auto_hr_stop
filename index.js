@@ -1,13 +1,77 @@
 const express = require("express");
 const { chromium } = require("playwright");
+const fs = require("fs");
+const path = require("path");
 require("dotenv").config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+const LEAVE_DATA_JSON =
+  process.env.LEAVE_DATA_JSON ||
+  path.join(__dirname, "leave_days.json");
+
 app.use(express.json());
 
-// Helper function to login
+// === Utility Functions ===
+
+function loadLeaveData() {
+  try {
+    if (!fs.existsSync(LEAVE_DATA_JSON)) {
+      fs.writeFileSync(
+        LEAVE_DATA_JSON,
+        JSON.stringify({ dates: [], holidays: [] }, null, 2)
+      );
+    }
+    const raw = fs.readFileSync(LEAVE_DATA_JSON, "utf8");
+    const parsed = JSON.parse(raw || "{}");
+    const dates = Array.isArray(parsed.dates) ? parsed.dates : [];
+    const holidays = Array.isArray(parsed.holidays) ? parsed.holidays : [];
+    return { dates, holidays };
+  } catch (err) {
+    console.error("❌ Failed to read leave data file:", err);
+    return { dates: [], holidays: [] };
+  }
+}
+
+function saveLeaveData(newData) {
+  const existing = loadLeaveData();
+
+  // Merge and deduplicate entries
+  const mergedDates = Array.from(
+    new Set([
+      ...(existing.dates || []).map((d) => String(d).trim()),
+      ...((newData.dates || []).map((d) => String(d).trim())),
+    ])
+  );
+
+  const mergedHolidays = Array.from(
+    new Set([
+      ...(existing.holidays || []).map((d) => String(d).trim()),
+      ...((newData.holidays || []).map((d) => String(d).trim())),
+    ])
+  );
+
+  const payload = { dates: mergedDates, holidays: mergedHolidays };
+  fs.writeFileSync(LEAVE_DATA_JSON, JSON.stringify(payload, null, 2));
+  return payload;
+}
+
+async function isOnLeaveToday() {
+  const today = new Date().toISOString().split("T")[0];
+  const { dates, holidays } = loadLeaveData();
+  const merged = new Set([...dates, ...holidays].map((d) => String(d).trim()));
+
+  if (merged.has(today)) {
+    console.log(`🛑 Leave/holiday found for ${today}, skipping attendance.`);
+    return true;
+  }
+
+  console.log(`✅ No leave/holiday for ${today}, proceeding with attendance.`);
+  return false;
+}
+
+// === HRStop Functions ===
 async function login(page, email, password) {
   console.log("🔵 Opening HRStop portal...");
   await page.goto("https://ccube.hrstop.com/");
@@ -19,235 +83,169 @@ async function login(page, email, password) {
   await page.fill("input[name='Password'], #Password", password);
 
   const postClickWaiters = [
-    page.waitForNavigation({ waitUntil: "networkidle", timeout: 15000 }).catch(() => null),
-    page.waitForSelector(".validation-summary-errors li, .validation-summary-errors span, .field-validation-error span:not(.field-validation-valid), .alert-danger, .text-danger, .error-message", { timeout: 12000 }).catch(() => null)
+    page
+      .waitForNavigation({ waitUntil: "networkidle", timeout: 15000 })
+      .catch(() => null),
+    page
+      .waitForSelector(
+        ".validation-summary-errors li, .alert-danger, .error-message",
+        { timeout: 12000 }
+      )
+      .catch(() => null),
   ];
 
   await Promise.all([
     page.click("button[type='submit'], input[type='submit'], .btn-primary"),
-    Promise.race(postClickWaiters)
+    Promise.race(postClickWaiters),
   ]);
 
   const currentUrl = page.url();
-  const loginErrorSelectors = [
-    "text=Invalid username",
-    "text=Invalid email",
-    "text=Invalid password",
-    "text=incorrect username",
-    "text=incorrect password",
-    ".validation-summary-errors li",
-    ".validation-summary-errors span",
-    ".alert-danger",
-    ".text-danger",
-    ".error-message",
-    ".field-validation-error span:not(.field-validation-valid)"
-  ];
-
-  let loginErrorMessage = "";
-  for (const selector of loginErrorSelectors) {
-    const element = await page.$(selector);
-    if (element) {
-      loginErrorMessage = ((await element.textContent()) || "").trim();
-      if (loginErrorMessage) break;
-    }
-  }
-
   const loginFormStillVisible = await page.$("#LoginForm");
 
-  const loginFailed =
-    loginFormStillVisible ||
-    currentUrl.toLowerCase().includes("login") ||
-    /invalid|incorrect|error/i.test(loginErrorMessage);
-
-  if (loginFailed) {
-    throw new Error(`Login failed: ${loginErrorMessage || "Check your credentials"}`);
+  if (loginFormStillVisible || currentUrl.includes("login")) {
+    throw new Error("Login failed: Check credentials");
   }
 
   console.log("🟢 Logged in!");
-
-  // Navigate to Dashboard (if not auto redirect)
-  if (!page.url().includes("Index")) {
+  if (!page.url().includes("Dashboard")) {
     await page.goto("https://ccube.hrstop.com/Dashboard/Index");
-    await page.waitForTimeout(2000);
   }
-
-  return true;
 }
 
-// Clock In function
 async function clockIn(page) {
   console.log("🔎 Searching for Clock In button...");
-
   const selectors = [
     "button#timein",
     "button[onclick*='PunchTimeIn']",
     "button:has-text('Clock In')",
-    "button:has-text('Punch In')",
     "a:has-text('Clock In')",
-    "[data-handler='PunchTimeIn']"
   ];
-
-  let clicked = false;
-  let usedSelector = "";
 
   for (const selector of selectors) {
     if (await page.$(selector)) {
-      console.log(`🟢 Button found: ${selector}`);
+      console.log(`🟢 Found: ${selector}`);
       await page.click(selector);
-      clicked = true;
-      usedSelector = selector;
-      break;
+      await page.waitForTimeout(3000);
+      return { success: true, message: "Clock In successful!" };
     }
   }
-
-  if (!clicked) {
-    throw new Error("Clock-In button not found");
-  }
-
-  await page.waitForTimeout(3000);
-
-  // Check for confirmation message
-  const success = await page.$("text=Success, text=Clock In, text=Punched");
-
-  return {
-    success: !!success,
-    message: success ? "Successfully clocked in!" : "Clock In clicked, but success message not detected"
-  };
+  throw new Error("Clock In button not found");
 }
 
-// Clock Out function
 async function clockOut(page) {
   console.log("🔎 Searching for Clock Out button...");
-
   const selectors = [
     "button#timeout",
     "button[onclick*='PunchTimeOut']",
     "button:has-text('Clock Out')",
-    "button:has-text('Punch Out')",
     "a:has-text('Clock Out')",
-    "[data-handler='PunchTimeOut']"
   ];
-
-  let clicked = false;
-  let usedSelector = "";
 
   for (const selector of selectors) {
     if (await page.$(selector)) {
-      console.log(`🟢 Button found: ${selector}`);
+      console.log(`🟢 Found: ${selector}`);
       await page.click(selector);
-      clicked = true;
-      usedSelector = selector;
-      break;
+      await page.waitForTimeout(3000);
+      return { success: true, message: "Clock Out successful!" };
     }
   }
-
-  if (!clicked) {
-    throw new Error("Clock-Out button not found");
-  }
-
-  await page.waitForTimeout(3000);
-
-  // Check for confirmation message
-  const success = await page.$("text=Success, text=Clock Out, text=Punched");
-
-  return {
-    success: !!success,
-    message: success ? "Successfully clocked out!" : "Clock Out clicked, but success message not detected"
-  };
+  throw new Error("Clock Out button not found");
 }
 
-// Clock In API endpoint
+// === API Endpoints ===
+
+// Get existing leave data
+app.get("/leave-config", (req, res) => {
+  const data = loadLeaveData();
+  res.json({ success: true, data, path: LEAVE_DATA_JSON });
+});
+
+// Append new leave/holiday dates
+app.post("/leave-config", (req, res) => {
+  try {
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({
+        success: false,
+        error: "Provide JSON body with 'dates' and/or 'holidays' arrays",
+      });
+    }
+
+    const updated = saveLeaveData(req.body);
+    res.json({
+      success: true,
+      message: "Leave configuration updated successfully (appended)",
+      data: updated,
+    });
+  } catch (err) {
+    console.error("❌ Failed to save leave config:", err);
+    res
+      .status(500)
+      .json({ success: false, error: "Failed to save leave config" });
+  }
+});
+
+// Clock In API
 app.get("/clock-in", async (req, res) => {
-  const browser = await chromium.launch({
-    headless: true,
-  });
-
-  const page = await browser.newPage();
-
-  // Get credentials from environment or request body
-  const EMAIL = req.body.email || process.env.HRSTOP_EMAIL;
-  const PASSWORD = req.body.password || process.env.HRSTOP_PASSWORD;
-
-  if (!EMAIL || !PASSWORD) {
-    await browser.close();
-    return res.status(400).json({
+  if (await isOnLeaveToday()) {
+    return res.json({
       success: false,
-      error: "Email and password are required. Set HRSTOP_EMAIL and HRSTOP_PASSWORD environment variables or provide in request body."
+      message: "Skipped check-in (on leave or holiday today)",
     });
   }
 
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage();
+
   try {
+    const EMAIL = process.env.HRSTOP_EMAIL;
+    const PASSWORD = process.env.HRSTOP_PASSWORD;
     await login(page, EMAIL, PASSWORD);
     const result = await clockIn(page);
-
-    await browser.close();
-
-    res.json({
-      success: result.success,
-      message: result.message,
-      timestamp: new Date().toISOString()
-    });
+    res.json({ ...result, timestamp: new Date().toISOString() });
   } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
     await browser.close();
-    console.error("❌ ERROR:", err);
-    res.status(500).json({
-      success: false,
-      error: err.message || "An error occurred during clock in"
-    });
   }
 });
 
-// Clock Out API endpoint
+// Clock Out API
 app.get("/clock-out", async (req, res) => {
-  const browser = await chromium.launch({
-    headless: true,
-  });
+  if (await isOnLeaveToday()) {
+    return res.json({
+      success: false,
+      message: "Skipped check-out (on leave or holiday today)",
+    });
+  }
 
+  const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
 
-  // Get credentials from environment or request body
-  const EMAIL = req.body.email || process.env.HRSTOP_EMAIL;
-  const PASSWORD = req.body.password || process.env.HRSTOP_PASSWORD;
-
-  if (!EMAIL || !PASSWORD) {
-    await browser.close();
-    return res.status(400).json({
-      success: false,
-      error: "Email and password are required. Set HRSTOP_EMAIL and HRSTOP_PASSWORD environment variables or provide in request body."
-    });
-  }
-
   try {
+    const EMAIL = process.env.HRSTOP_EMAIL;
+    const PASSWORD = process.env.HRSTOP_PASSWORD;
     await login(page, EMAIL, PASSWORD);
     const result = await clockOut(page);
-
-    await browser.close();
-
-    res.json({
-      success: result.success,
-      message: result.message,
-      timestamp: new Date().toISOString()
-    });
+    res.json({ ...result, timestamp: new Date().toISOString() });
   } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  } finally {
     await browser.close();
-    console.error("❌ ERROR:", err);
-    res.status(500).json({
-      success: false,
-      error: err.message || "An error occurred during clock out"
-    });
   }
 });
 
-// Health check endpoint
+// Health Check
 app.get("/health", (req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() });
 });
 
-// Start server
+// Start Server
 app.listen(PORT, () => {
-  console.log(`🚀 HRStop API server running on port ${PORT}`);
-  console.log(`📡 Endpoints available:`);
-  console.log(`   GET  http://localhost:${PORT}/clock-in`);
-  console.log(`   GET  http://localhost:${PORT}/clock-out`);
-  console.log(`   GET  http://localhost:${PORT}/health`);
+  console.log(`🚀 HRStop API running on port ${PORT}`);
+  console.log(`📡 Endpoints:`);
+  console.log(`   GET  /clock-in`);
+  console.log(`   GET  /clock-out`);
+  console.log(`   GET  /leave-config`);
+  console.log(`   PUT  /leave-config`);
+  console.log(`   GET  /health`);
 });
